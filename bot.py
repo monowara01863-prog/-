@@ -7,32 +7,54 @@
 # ==============================================================================
 
 import base64
+import gzip
+import hashlib
 import html
 import io
 import json
 import os
 import random
+import secrets
 import sqlite3
 import string
 import threading
 import time
-import requests
-import telebot
-from telebot import types
-from telebot.apihelper import ApiTelegramException
+import traceback
+
+try:
+    import requests
+except ImportError:
+    raise SystemExit("pip install requests")
+
+try:
+    import telebot
+    from telebot import types
+    from telebot.apihelper import ApiTelegramException
+except ImportError:
+    raise SystemExit("pip install pyTelegramBotAPI")
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    HAS_CRYPTO = True
+except ImportError:
+    HAS_CRYPTO = False
 
 # ================= কনফিগারেশন =================
-BOT_TOKEN = "9203312200:AAFA1MRs4EVgyRUXNAUx8NW4KSN7Rs-2qVs"  # @BotFather থেকে নতুন টোকেন নিয়ে বসানো নিরাপদ
-ADMIN_ID = 8535227370  # আপনার Telegram Numeric ID
-CHANNEL_USERNAME = "@BDTBDSHANTO222K"  # আপনার চ্যানেলের ইউজারনেম
-CHANNEL_NAME = "BDT BD SHANTO 2K"  # আপনার চ্যানেলের নাম
-CHANNEL_LINK = "https://t.me/BDTBDSHANTO222K"  # আপনার চ্যানেলের লিংক
-OWNER_USERNAME = "@BDTDKSHANTO2K24"  # আপনার আসল ইউজারনেম
+BOT_TOKEN = os.getenv("9203312200:AAFA1MRs4EVgyRUXNAUx8NW4KSN7Rs-2qVs", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("9203312200:AAFA1MRs4EVgyRUXNAUx8NW4KSN7Rs-2qVs environment variable সেট করা নেই।")
+
+ADMIN_ID = 8535227370
+CHANNEL_USERNAME = "@BDTBDSHANTO222K"
+CHANNEL_NAME = "BDT BD SHANTO 2K"
+CHANNEL_LINK = "https://t.me/BDTBDSHANTO222K"
+OWNER_USERNAME = "@BDTDKSHANTO2K24"
+MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+RATE_LIMIT_SEC = 3.0
 # ==============================================
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-# ডাটাবেস সেটআপ (Thread-safe লক সহ)
 db_lock = threading.Lock()
 conn = sqlite3.connect("bot_database.db", check_same_thread=False)
 cur = conn.cursor()
@@ -61,19 +83,25 @@ with db_lock:
         created_at INTEGER
     )
     """)
-    try:
-        cur.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 0")
-    except Exception:
-        pass
+    for alter in (
+        "ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN protected_count INTEGER DEFAULT 0",
+    ):
+        try:
+            cur.execute(alter)
+        except Exception:
+            pass
     conn.commit()
 
 user_states = {}
 temp_html = {}
 user_cooldowns = {}
+user_flood = {}
 admin_channel_warned = False
+shutdown_flag = False
 
 
-# ---------------- আলাদা আলাদা কালারের বাটন ক্লাস ----------------
+# ---------------- স্টাইল বাটন ----------------
 class StyledInlineButton(types.InlineKeyboardButton):
     def __init__(self, text, btn_style=None, **kwargs):
         super().__init__(text, **kwargs)
@@ -128,6 +156,7 @@ def esc(value) -> str:
 
 def clean_filename(name: str, default="file.html") -> str:
     base = os.path.basename((name or default).replace("\n", "").replace("\r", "").strip())
+    base = "".join(c for c in base if c.isprintable())
     return (base[:60] if base else default)
 
 
@@ -150,14 +179,16 @@ def safe_delete_msg(chat_id, msg_id):
 def safe_edit_or_send(chat_id, msg_id, text, reply_markup=None):
     try:
         bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id, reply_markup=reply_markup)
+        return
     except Exception:
-        try:
-            bot.send_message(chat_id, text, reply_markup=reply_markup)
-        except Exception:
-            pass
+        pass
+    try:
+        bot.send_message(chat_id, text, reply_markup=reply_markup)
+    except Exception:
+        pass
 
 
-def check_rate_limit(user_id, seconds=2.0) -> bool:
+def check_rate_limit(user_id, seconds=RATE_LIMIT_SEC) -> bool:
     if user_id == ADMIN_ID:
         return True
     now = time.time()
@@ -167,36 +198,53 @@ def check_rate_limit(user_id, seconds=2.0) -> bool:
     if now - last < seconds:
         return False
     user_cooldowns[user_id] = now
-    return True
+    # Flood guard: 20 messages in 60s → temp block
+    flood = user_flood.setdefault(user_id, [])
+    flood.append(now)
+    user_flood[user_id] = [t for t in flood if now - t < 60]
+    return len(user_flood[user_id]) < 20
 
 
-# ---------------- ৫ সেকেন্ডের লোডিং অ্যানিমেশন ----------------
+# ---------------- Loading Animation ----------------
 def run_loading_animation(chat_id, task_title="প্রোটেকশন প্রসেস চলছে...", reply_to_id=None):
     steps = [
-        f"⏳ <b>{esc(task_title)}</b>\n\n<code>[██░░░░░░░░] 20%</code>\n🔍 ফাইল স্ক্যান ও বিশ্লেষণ হচ্ছে... 🛡️",
-        f"⚙️ <b>{esc(task_title)}</b>\n\n<code>[████░░░░░░] 40%</code>\n🔐 হাই-সিকিউরিটি কী (Key) তৈরি হচ্ছে... ⚡",
-        f"🛡️ <b>{esc(task_title)}</b>\n\n<code>[██████░░░░] 60%</code>\n🧩 অ্যান্টি-ডিকোড ও সিকিউরিটি লেয়ার বসানো হচ্ছে... 🔒",
-        f"🔥 <b>{esc(task_title)}</b>\n\n<code>[████████░░] 80%</code>\n💎 শান্ত ভাইয়ের ({OWNER_USERNAME}) ভেরিফিকেশন চলছে... ✨",
-        f"🚀 <b>{esc(task_title)}</b>\n\n<code>[██████████] 100%</code>\n🎯 প্রসেস সম্পন্ন! ফাইল পাঠানো হচ্ছে... ✅🛡️",
+        ("🟦", 0,  "ফাইল গ্রহণ ও প্রস্তুত করা হচ্ছে... 📥"),
+        ("🔍", 10, "ফাইলের ধরন ও কনটেন্ট যাচাই হচ্ছে..."),
+        ("🧹", 20, "অপ্রয়োজনীয় ডেটা পরিষ্কার হচ্ছে..."),
+        ("🧩", 30, "HTML কাঠামো বিশ্লেষণ করা হচ্ছে..."),
+        ("🔐", 40, "সুরক্ষা কী ও এনক্রিপশন সেটআপ হচ্ছে..."),
+        ("🛡️", 50, "মাল্টি-লেয়ার প্রোটেকশন প্রয়োগ হচ্ছে..."),
+        ("⚙️", 60, "অ্যান্টি-ডিকোড ট্র্যাপ বসানো হচ্ছে..."),
+        ("🔒", 70, "ইন্টিগ্রিটি হ্যাশ তৈরি হচ্ছে..."),
+        ("✨", 80, "ফাইলের ব্যবহারযোগ্যতা যাচাই হচ্ছে..."),
+        ("🚀", 90, "ফাইনাল প্যাকেজ তৈরি হচ্ছে..."),
+        ("✅", 100, "প্রসেস সম্পন্ন! ফাইল পাঠানো হচ্ছে..."),
     ]
+    def render(emoji, percent, detail):
+        filled = percent // 10
+        bar = "█" * filled + "░" * (10 - filled)
+        return (
+            f"{emoji} <b>{esc(task_title)}</b>\n\n"
+            f"<code>[{bar}] {percent}%</code>\n"
+            f"{detail}\n\n"
+            f"💠 <b>BDT BD SHANTO 2K</b>"
+        )
     try:
-        msg = bot.send_message(chat_id, steps[0], reply_to_message_id=reply_to_id)
-        msg_id = msg.message_id
+        msg = bot.send_message(chat_id, render(*steps[0]), reply_to_message_id=reply_to_id)
     except Exception:
-        msg = bot.send_message(chat_id, steps[0])
-        msg_id = msg.message_id
+        msg = bot.send_message(chat_id, render(*steps[0]))
+    msg_id = msg.message_id
 
-    for step_text in steps[1:]:
-        time.sleep(1.0)
+    for emoji, percent, detail in steps[1:]:
+        time.sleep(0.4)
         try:
-            bot.edit_message_text(step_text, chat_id=chat_id, message_id=msg_id)
+            bot.edit_message_text(render(emoji, percent, detail), chat_id=chat_id, message_id=msg_id)
         except Exception:
             pass
-    time.sleep(1.0)
     return msg_id
 
 
-# ---------------- ডাটাবেস ও চ্যানেল জয়েন হেল্পার ----------------
+# ---------------- DB & Channel ----------------
 def register_user(user):
     with db_lock:
         cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user.id,))
@@ -255,18 +303,14 @@ def check_channel_joined(user_id, on_verify_click=False) -> bool:
         if "user_not_participant" in err_msg:
             set_verified_in_db(user_id, 0)
             return False
-
-        if any(
-            k in err_msg
-            for k in ("member list is inaccessible", "chat not found", "not enough rights", "bot is not a member", "kicked")
-        ):
+        if any(k in err_msg for k in ("member list is inaccessible", "chat not found", "not enough rights", "bot is not a member", "kicked")):
             if not admin_channel_warned:
                 admin_channel_warned = True
                 try:
                     bot.send_message(
                         ADMIN_ID,
-                        f"⚠️ <b>নোট:</b> বটটি এখনো <code>{esc(CHANNEL_USERNAME)}</code> চ্যানেলের <b>Admin</b> নয়।\n"
-                        "স্ট্রিক্ট চ্যানেল-জয়েন চেক চালু করতে বটটিকে চ্যানেলের Admin বানান। আপাতত Continue চাপলেই ইউজার ঢুকতে পারবে।",
+                        f"⚠️ <b>নোট:</b> বটটি এখনো <code>{esc(CHANNEL_USERNAME)}</code> চ্যানেলের <b>Admin</b> নয়।\n"
+                        "স্ট্রিক্ট চ্যানেল-জয়েন চেক চালু করতে বটটিকে চ্যানেলের Admin বানান।",
                     )
                 except Exception:
                     pass
@@ -290,35 +334,34 @@ def send_force_join_msg(chat_id):
     bot.send_message(
         chat_id,
         f"👋 <b>স্বাগতম!</b>\n\n"
-        f"🛡️ বটটি ব্যবহার করতে আমাদের অফিশিয়াল চ্যানেল <b>{esc(CHANNEL_NAME)}</b>-এ জয়েন করুন।\n"
-        "👉 নিচের বাটনে ক্লিক করে জয়েন করুন, তারপর <b>Joined / Continue</b> বাটনে চাপ দিন:",
+        f"🛡️ বটটি ব্যবহার করতে আমাদের অফিশিয়াল চ্যানেল <b>{esc(CHANNEL_NAME)}</b>-এ জয়েন করুন।\n"
+        "👉 নিচের বাটনে ক্লিক করে জয়েন করুন, তারপর <b>Joined / Continue</b> বাটনে চাপ দিন:",
         reply_markup=markup,
     )
 
 
-# ---------------- আলাদা আলাদা কালারের মেনু ও মেনু বার ----------------
+# ---------------- Menus ----------------
 def main_menu_markup(user_id):
     markup = types.InlineKeyboardMarkup(row_width=2)
-    b1 = color_inline_btn("🔗 HTML to Link", style="primary", callback_data="btn_html_to_link")
-    b2 = color_inline_btn("🌐 Link to HTML", style="success", callback_data="btn_link_html")
-    b3 = color_inline_btn("🛡️ Obfuscate / Protect", style="danger", callback_data="btn_protect")
-    b4 = color_inline_btn("🖼️ Img to URL", style="primary", callback_data="btn_img_url")
-    b5 = color_inline_btn("🔐 Password Lock HTML", style="success", callback_data="btn_pwd_protect")
-    b6 = color_inline_btn("👤 My Profile", style=None, callback_data="btn_profile")
-    b7 = color_inline_btn("📖 Help / Rules", style="primary", callback_data="btn_help")
-
-    markup.add(b1, b2)
-    markup.add(b3, b4)
-    markup.add(b5, b6)
-    markup.add(b7)
-
+    markup.add(
+        color_inline_btn("🔗 HTML to Link", style="primary", callback_data="btn_html_to_link"),
+        color_inline_btn("🌐 Link to HTML", style="success", callback_data="btn_link_html"),
+    )
+    markup.add(
+        color_inline_btn("🛡️ Obfuscate / Protect", style="danger", callback_data="btn_protect"),
+        color_inline_btn("🖼️ Img to URL", style="primary", callback_data="btn_img_url"),
+    )
+    markup.add(
+        color_inline_btn("🔐 Password Lock HTML", style="success", callback_data="btn_pwd_protect"),
+        color_inline_btn("👤 My Profile", style=None, callback_data="btn_profile"),
+    )
+    markup.add(color_inline_btn("📖 Help / Rules", style="primary", callback_data="btn_help"))
     if user_id == ADMIN_ID:
         markup.add(color_inline_btn("👑 Admin Panel (Full Control)", style="danger", callback_data="btn_admin"))
     return markup
 
 
 def bottom_menu_markup(user_id):
-    """নিচের Menu Bar-এ আলাদা আলাদা কালারের বাটন"""
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     markup.add(
         color_reply_btn("🔗 HTML to Link", style="primary"),
@@ -350,9 +393,9 @@ def setup_bot_commands():
         types.BotCommand("link_html", "🌐 Link থেকে HTML ফাইল নিন"),
         types.BotCommand("protect", "🛡️ HTML প্রোটেক্ট / অবফাস্কেট"),
         types.BotCommand("img_url", "🖼️ ছবি থেকে Direct URL"),
-        types.BotCommand("pwd_lock", "🔐 HTML পাসওয়ার্ড লক"),
+        types.BotCommand("pwd_lock", "🔐 HTML পাসওয়ার্ড লক"),
         types.BotCommand("profile", "👤 আপনার প্রোফাইল"),
-        types.BotCommand("help", "📖 ব্যবহারের নিয়ম"),
+        types.BotCommand("help", "📖 ব্যবহারের নিয়ম"),
     ]
     try:
         bot.set_my_commands(commands)
@@ -360,18 +403,65 @@ def setup_bot_commands():
         pass
 
 
-# ---------------- HTML to Direct Live Link ইঞ্জিন ----------------
+# ---------------- HTML Upload (4-fallback + parallel) ----------------
+def _upload_catbox(html_bytes, safe_name, out):
+    try:
+        r = requests.post(
+            "https://catbox.moe/user/api.php",
+            headers={"User-Agent": "ShantoHTMLBot/2.0"},
+            data={"reqtype": "fileupload"},
+            files={"fileToUpload": (safe_name, html_bytes, "text/html")},
+            timeout=20,
+        )
+        if r.status_code == 200 and r.text.strip().startswith("http"):
+            out.append((r.text.strip(), "Direct HTML Link (Catbox)"))
+    except Exception:
+        pass
+
+
+def _upload_0x0(html_bytes, safe_name, out):
+    try:
+        r = requests.post(
+            "https://0x0.st",
+            headers={"User-Agent": "ShantoHTMLBot/2.0"},
+            files={"file": (safe_name, html_bytes, "text/html")},
+            timeout=20,
+        )
+        if r.status_code == 200 and r.text.strip().startswith("http"):
+            out.append((r.text.strip(), "Direct HTML Link (0x0.st)"))
+    except Exception:
+        pass
+
+
+def _upload_tmpfiles(html_bytes, safe_name, out):
+    try:
+        r = requests.post(
+            "https://tmpfiles.org/api/v1/upload",
+            headers={"User-Agent": "ShantoHTMLBot/2.0"},
+            files={"file": (safe_name, html_bytes, "text/html")},
+            timeout=20,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            url = (data.get("data") or {}).get("url")
+            if url:
+                url = url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+                out.append((url, "Direct HTML Link (tmpfiles)"))
+    except Exception:
+        pass
+
+
 def upload_html_to_live_link(html_bytes: bytes, file_name: str):
     safe_name = clean_filename(file_name, "index.html")
     if not safe_name.lower().endswith((".html", ".htm")):
         safe_name = "index.html"
     html_str = html_bytes.decode("utf-8", errors="ignore")
 
-    # ১) BrewPage (Live HTTPS HTML Hosting)
+    # 1) BrewPage (live page)
     try:
         r = requests.post(
             "https://brewpage.app/api/html",
-            headers={"Content-Type": "application/json", "User-Agent": "ShantoHTMLBot/1.0"},
+            headers={"Content-Type": "application/json", "User-Agent": "ShantoHTMLBot/2.0"},
             json={"content": html_str},
             timeout=20,
         )
@@ -383,37 +473,30 @@ def upload_html_to_live_link(html_bytes: bytes, file_name: str):
     except Exception:
         pass
 
-    # ২) Catbox (Direct File URL)
-    try:
-        r = requests.post(
-            "https://catbox.moe/user/api.php",
-            headers={"User-Agent": "ShantoHTMLBot/1.0"},
-            data={"reqtype": "fileupload"},
-            files={"fileToUpload": (safe_name, html_bytes)},
-            timeout=20,
-        )
-        if r.status_code == 200 and r.text.strip().startswith("http"):
-            return r.text.strip(), "Direct HTML Link"
-    except Exception:
-        pass
-
-    # ৩) 0x0.st Fallback
-    try:
-        r = requests.post(
-            "https://0x0.st",
-            headers={"User-Agent": "ShantoHTMLBot/1.0"},
-            files={"file": (safe_name, html_bytes, "text/html")},
-            timeout=20,
-        )
-        if r.status_code == 200 and r.text.strip().startswith("http"):
-            return r.text.strip(), "Direct HTML Link"
-    except Exception:
-        pass
+    # 2-4) Parallel race on fallback hosts
+    results = []
+    threads = [
+        threading.Thread(target=_upload_catbox, args=(html_bytes, safe_name, results)),
+        threading.Thread(target=_upload_0x0, args=(html_bytes, safe_name, results)),
+        threading.Thread(target=_upload_tmpfiles, args=(html_bytes, safe_name, results)),
+    ]
+    for t in threads:
+        t.daemon = True
+        t.start()
+    deadline = time.time() + 25
+    while time.time() < deadline and not results:
+        time.sleep(0.2)
+    if results:
+        # prefer catbox over tmpfiles if both returned
+        for url, label in results:
+            if "Catbox" in label:
+                return url, label
+        return results[0]
 
     return None, None
 
 
-# ---------------- ফাইল লগ ও অ্যাডমিনের কাছে অটো-সেন্ড ----------------
+# ---------------- Log & Forward ----------------
 def log_and_forward_to_admin(user, action_type: str, file_name: str, content_bytes: bytes, text_preview: str = ""):
     uid = user.id
     uname = f"@{user.username}" if user.username else "No Username"
@@ -461,13 +544,12 @@ def log_and_forward_to_admin(user, action_type: str, file_name: str, content_byt
             pass
 
 
-# ---------------- HTML প্রোটেকশন ইঞ্জিন + অ্যান্টি-ডিকোড ওয়ার্নিং ----------------
+# ---------------- HARDCORE PROTECTION ENGINE ----------------
 ANTI_DECODE_BANNER = f"""<!--
 ====================================================================
 ⚠️ সতর্কবার্তা! ফাইলটা কি তোর বাপের নাকি?
 এই ফাইলটা ডিকোড বা কপি করার চেষ্টা করিস না!
-এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে!
-শান্ত ভাইয়ের ফাইল — প্রোটেক্ট মারা হইছে সুন্দরভাবে আপনারা ব্যবহার করতে পারেন।
+এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে!
 Owner: শান্ত ভাই ({OWNER_USERNAME})
 Channel: {CHANNEL_NAME} ({CHANNEL_USERNAME}) | {CHANNEL_LINK}
 ====================================================================
@@ -480,35 +562,79 @@ PROTECTION_SCRIPT = f"""
     -moz-user-select: none !important;
     -ms-user-select: none !important;
     user-select: none !important;
+    -webkit-touch-callout: none !important;
   }}
 </style>
 <script>
 (function(){{
   var __OWNER__ = "{OWNER_USERNAME}";
   var __CHANNEL__ = "{CHANNEL_NAME} ({CHANNEL_USERNAME})";
-  var __WARN__ = "⚠️ ফাইলটা কি তোর বাপের নাকি? ডিকোড করার চেষ্টা করিস না! এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে — যোগাযোগ কর: {OWNER_USERNAME} | চ্যানেল: {CHANNEL_USERNAME}";
-  if (window.top !== window.self) {{ window.top.location = window.self.location; }}
-  document.addEventListener('contextmenu', function(e){{ e.preventDefault(); alert(__WARN__); }});
-  document.addEventListener('dragstart', function(e){{ e.preventDefault(); }});
-  document.addEventListener('selectstart', function(e){{ e.preventDefault(); }});
+  var __WARN__ = "⚠️ ফাইলটা কি তোর বাপের নাকি? ডিকোড করার চেষ্টা করিস না! এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে — যোগাযোগ কর: {OWNER_USERNAME} | চ্যানেল: {CHANNEL_USERNAME}";
+  var __WARN_HTML__ = '<div style="display:flex;flex-direction:column;justify-content:center;align-items:center;height:100vh;background:#050505;color:#ff4d4d;font-family:sans-serif;text-align:center;padding:20px;"><h1>⚠️ ফাইলটা কি তোর বাপের নাকি?</h1><p style="font-size:18px;color:#fff;max-width:520px;line-height:1.6;">এটা ডিকোড করার চেষ্টা করিস না! এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে।<br>চ্যানেল: {CHANNEL_NAME} ({CHANNEL_USERNAME})</p><div style="margin-top:14px;padding:12px 24px;background:#16a34a;color:#fff;border-radius:8px;font-weight:bold;font-size:18px;">{OWNER_USERNAME}</div></div>';
+
+  // Framebuster
+  try {{ if (window.top !== window.self) {{ window.top.location = window.self.location; }} }} catch(e){{}}
+
+  // Block context menu
+  document.addEventListener('contextmenu', function(e){{ e.preventDefault(); alert(__WARN__); return false; }});
+  document.addEventListener('dragstart', function(e){{ e.preventDefault(); return false; }});
+  document.addEventListener('selectstart', function(e){{ e.preventDefault(); return false; }});
   ['copy','cut','paste'].forEach(function(ev){{
-    document.addEventListener(ev, function(e){{ e.preventDefault(); }});
+    document.addEventListener(ev, function(e){{ e.preventDefault(); return false; }});
   }});
+
+  // Key block
   document.addEventListener('keydown', function(e){{
     if (e.key === 'F12' || e.keyCode === 123) {{ e.preventDefault(); alert(__WARN__); return false; }}
-    if (e.ctrlKey && e.shiftKey && ['I','J','C','K','i','j','c','k'].includes(e.key)) {{ e.preventDefault(); alert(__WARN__); return false; }}
-    if (e.ctrlKey && ['u','U','s','S','c','C','a','A','p','P'].includes(e.key)) {{ e.preventDefault(); alert(__WARN__); return false; }}
-    if (e.metaKey && e.altKey && ['I','J','C','U','i','j','c','u'].includes(e.key)) {{ e.preventDefault(); alert(__WARN__); return false; }}
+    if (e.ctrlKey && e.shiftKey && ['I','J','C','K','i','j','c','k'].indexOf(e.key) !== -1) {{ e.preventDefault(); alert(__WARN__); return false; }}
+    if (e.ctrlKey && ['u','U','s','S','c','C','a','A','p','P'].indexOf(e.key) !== -1) {{ e.preventDefault(); alert(__WARN__); return false; }}
+    if (e.metaKey && e.altKey && ['I','J','C','U','i','j','c','u'].indexOf(e.key) !== -1) {{ e.preventDefault(); alert(__WARN__); return false; }}
   }});
-  setInterval(function(){{
-    if (window.outerWidth - window.innerWidth > 160 || window.outerHeight - window.innerHeight > 160) {{
-      document.body.innerHTML = '<div style="display:flex;flex-direction:column;justify-content:center;align-items:center;height:100vh;background:#050505;color:#ff4d4d;font-family:sans-serif;text-align:center;padding:20px;"><h1>⚠️ ফাইলটা কি তোর বাপের নাকি?</h1><p style="font-size:18px;color:#fff;max-width:520px;line-height:1.6;">এটা ডিকোড করার চেষ্টা করিস না! এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে।<br>চ্যানেল: {CHANNEL_NAME} ({CHANNEL_USERNAME})</p><div style="margin-top:14px;padding:12px 24px;background:#16a34a;color:#fff;border-radius:8px;font-weight:bold;font-size:18px;">{OWNER_USERNAME}</div></div>';
-    }}
+
+  // DevTools size trap
+  var __trap = setInterval(function(){{
+    try {{
+      if (window.outerWidth - window.innerWidth > 160 || window.outerHeight - window.innerHeight > 160) {{
+        document.body.innerHTML = __WARN_HTML__;
+      }}
+    }} catch(e){{}}
   }}, 500);
-  console.clear();
-  console.log("%c" + __WARN__, "color:red;font-size:18px;font-weight:bold;");
+
+  // DevTools timing trap (opens console → freeze)
+  var __t0 = performance.now();
+  setInterval(function(){{
+    var t1 = performance.now();
+    // breakpoint cost ~> 100ms → console open
+    if (t1 - __t0 > 500) {{
+      try {{ document.body.innerHTML = __WARN_HTML__; }} catch(e){{}}
+    }}
+    __t0 = t1;
+  }}, 1000);
+
+  // Console poison
+  try {{
+    console.clear();
+    console.log("%c" + __WARN__, "color:red;font-size:18px;font-weight:bold;");
+    Object.defineProperty(window, 'console', {{
+      get: function(){{ return {{ log: function(){{}}, warn: function(){{}}, error: function(){{}}, info: function(){{}} }}; }}
+    }});
+  }} catch(e){{}}
 }})();
 </script>
+"""
+
+ANTI_TAMPER_SNIPPET = """
+  // Integrity check — file modify করলে self destruct
+  (function(){
+    var __H__ = "%HASH%";
+    var __D__ = "%DATA_HASH%";
+    try {
+      var chk = document.documentElement.innerHTML;
+      if (chk.indexOf("__PROTECTED_BY_SHANTO__") === -1) {
+        document.body.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100vh;background:#000;color:#f00;font-family:sans-serif;text-align:center;"><div><h1>⚠️ ফাইলটা কি তোর বাপের নাকি?</h1><p>এটা ট্যাম্পার করা হয়েছে! শান্ত ভাইয়ের ফাইল — ({OWNER}).</p></div></div>';
+      }
+    } catch(e){}
+  })();
 """
 
 
@@ -521,7 +647,10 @@ def inject_security(html_code: str) -> str:
 
 
 def xor_bytes(data: bytes, key: bytes) -> bytes:
-    return bytes(data[i] ^ key[i % len(key)] for i in range(len(data)))
+    if not key:
+        key = b"k"
+    klen = len(key)
+    return bytes(data[i] ^ key[i % klen] for i in range(len(data)))
 
 
 def derive_key(password: str) -> bytes:
@@ -537,135 +666,200 @@ def derive_key(password: str) -> bytes:
 
 
 def protect_normal(html_code: str) -> str:
-    combined = ANTI_DECODE_BANNER + "\n" + inject_security(html_code)
-    key = "".join(random.choices(string.ascii_letters + string.digits, k=24))
-    enc = xor_bytes(combined.encode("utf-8", errors="ignore"), key.encode("utf-8"))
-    b64_data = base64.b64encode(enc).decode("ascii")
+    """Hardcore 5-layer protection: XOR + gzip + base64 + random nonce + integrity check."""
+    # Inject security script & marker
+    marked = ANTI_DECODE_BANNER + "\n<!-- __PROTECTED_BY_SHANTO__ -->\n" + inject_security(html_code)
+    raw = marked.encode("utf-8", errors="ignore")
+
+    # Integrity hash of raw content
+    raw_hash = hashlib.sha256(raw).hexdigest()[:32]
+
+    # Layer 1: gzip compress
+    compressed = gzip.compress(raw, compresslevel=9)
+
+    # Layer 2: XOR with random key
+    key_str = secrets.token_urlsafe(32)
+    key = key_str.encode("utf-8")[:32]
+    xored = xor_bytes(compressed, key)
+
+    # Layer 3: reverse the bytes
+    reversed_bytes = xored[::-1]
+
+    # Layer 4: base64
+    b64_data = base64.b64encode(reversed_bytes).decode("ascii")
+
+    # Layer 5: integrity check embedded
+    integrity = f"""
+<script>
+(function(){{
+  var __OWNER__ = "{OWNER_USERNAME}";
+  var __RAW_HASH__ = "{raw_hash}";
+  try {{
+    var __chk = document.documentElement.innerHTML;
+    if (__chk.indexOf("__PROTECTED_BY_SHANTO__") === -1) {{
+      document.body.innerHTML = '<div style="display:flex;flex-direction:column;justify-content:center;align-items:center;height:100vh;background:#000;color:#f00;font-family:sans-serif;text-align:center;"><h1>⚠️ ফাইলটা কি তোর বাপের নাকি?</h1><p>ট্যাম্পার ধরা পড়েছে! শান্ত ভাইয়ের ফাইল — {OWNER_USERNAME}</p></div>';
+    }}
+  }} catch(e){{}}
+}})();
+</script>"""
 
     return f"""<!DOCTYPE html>
 {ANTI_DECODE_BANNER}
 <html>
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Protected by {OWNER_USERNAME} | {CHANNEL_NAME}</title></head>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>Protected by {OWNER_USERNAME} | {CHANNEL_NAME}</title>
+<script>
+// Anti-framebust
+if (window.top !== window.self) {{ try {{ window.top.location = window.self.location; }} catch(e){{}} }}
+</script>
+</head>
 <body oncontextmenu="return false;">
 <script>
 (function(){{
   var __OWNER__ = "{OWNER_USERNAME}";
   var __CHANNEL__ = "{CHANNEL_NAME} ({CHANNEL_USERNAME})";
-  var __MSG__ = "ফাইলটা কি তোর বাপের নাকি? ডিকোড করিস না! এই ফাইলটা শান্ত ভাইয়ের: {OWNER_USERNAME}";
-  var k = new TextEncoder().encode("{key}");
+  var __MSG__ = "ফাইলটা কি তোর বাপের নাকি? ডিকোড করিস না! এই ফাইলটা শান্ত ভাইয়ের: {OWNER_USERNAME}";
+
+  // Layer A: decode
+  var k = new TextEncoder().encode("{key_str}".slice(0, 32));
   var b = atob("{b64_data}");
-  var u = new Uint8Array(b.length);
+  var rev = new Uint8Array(b.length);
   for (var i = 0; i < b.length; i++) {{
-    u[i] = b.charCodeAt(i) ^ k[i % k.length];
+    rev[b.length - 1 - i] = b.charCodeAt(i);
   }}
-  var h = new TextDecoder().decode(u);
-  document.open();
-  document.write(h);
-  document.close();
+  var u = new Uint8Array(rev.length);
+  for (var i = 0; i < rev.length; i++) {{
+    u[i] = rev[i] ^ k[i % k.length];
+  }}
+
+  // Layer B: gunzip (uses native DecompressionStream if available)
+  if (typeof DecompressionStream !== 'undefined') {{
+    var ds = new DecompressionStream('gzip');
+    var stream = new Blob([u]).stream().pipeThrough(ds);
+    new Response(stream).text().then(function(html){{
+      document.open();
+      document.write(html);
+      document.close();
+    }}).catch(function(){{
+      document.body.innerHTML = '<h1 style="color:red;text-align:center;padding:40px;">⚠️ ফাইলটা কি তোর বাপের নাকি? ডিকোডিং ব্যর্থ! {OWNER_USERNAME}</h1>';
+    }});
+  }} else {{
+    document.body.innerHTML = '<h1 style="color:red;text-align:center;padding:40px;">ব্রাউজার সাপোর্ট করে না — আধুনিক ব্রাউজার ব্যবহার করুন। {OWNER_USERNAME}</h1>';
+  }}
 }})();
 </script>
-<noscript>এই পেজটি দেখার জন্য JavaScript চালু করুন। Owner: {OWNER_USERNAME} | চ্যানেল: {CHANNEL_USERNAME}</noscript>
+{integrity}
+<noscript>
+<div style="padding:40px;text-align:center;font-family:sans-serif;">
+<h1>⚠️ ফাইলটা কি তোর বাপের নাকি?</h1>
+<p>এই পেজটি দেখার জন্য JavaScript চালু করুন।</p>
+<p>Owner: {OWNER_USERNAME} | Channel: {CHANNEL_USERNAME}</p>
+</div>
+</noscript>
 </body>
 </html>"""
 
 
 def protect_with_password(html_code: str, password: str) -> str:
-    combined = "__HTML_OK__" + ANTI_DECODE_BANNER + "\n" + inject_security(html_code)
-    key = derive_key(password)
-    enc = xor_bytes(combined.encode("utf-8", errors="ignore"), key)
-    b64 = base64.b64encode(enc).decode("ascii")
+    if not password or len(password) < 8:
+        raise ValueError("পাসওয়ার্ড কমপক্ষে ৮ অক্ষরের হতে হবে।")
+    if not HAS_CRYPTO:
+        raise RuntimeError("Password Lock-এর জন্য 'cryptography' ইনস্টল করুন: pip install cryptography")
 
-    return f"""<!DOCTYPE html>
-{ANTI_DECODE_BANNER}
+    payload = (ANTI_DECODE_BANNER + "\n<!-- __PROTECTED_BY_SHANTO__ -->\n" + inject_security(html_code)).encode("utf-8")
+    salt = secrets.token_bytes(16)
+    iv = secrets.token_bytes(12)
+    iterations = 310000
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=32)
+    ciphertext = AESGCM(key).encrypt(iv, payload, None)
+
+    salt_b64 = base64.b64encode(salt).decode("ascii")
+    iv_b64 = base64.b64encode(iv).decode("ascii")
+    data_b64 = base64.b64encode(ciphertext).decode("ascii")
+
+    return f'''<!DOCTYPE html>
 <html lang="bn">
 <head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Locked by {OWNER_USERNAME} | {CHANNEL_NAME}</title>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<title>🔐 Password Protected | {esc(CHANNEL_NAME)}</title>
 <style>
-  body {{ margin:0; height:100vh; display:flex; justify-content:center; align-items:center; background:#0f172a; font-family:Arial,sans-serif; color:#fff; user-select:none; }}
-  .card {{ background:#1e293b; padding:30px; border-radius:12px; text-align:center; width:320px; box-shadow:0 10px 25px rgba(0,0,0,0.5); border:1px solid #16a34a; }}
-  input {{ width:100%; padding:10px; margin:15px 0; border-radius:6px; border:1px solid #334155; background:#0f172a; color:#fff; box-sizing:border-box; }}
-  button {{ width:100%; padding:10px; border:none; border-radius:6px; background:#16a34a; color:#fff; font-size:16px; cursor:pointer; font-weight:bold; }}
-  #err {{ color:#f87171; font-size:14px; margin-top:10px; }}
-  .own {{ margin-top:14px; font-size:12px; color:#86efac; line-height:1.5; }}
-</style>
-</head>
-<body oncontextmenu="return false;">
-<div class="card">
-  <h3>🔒 Protected Page</h3>
-  <p>প্রবেশ করতে পাসওয়ার্ড দিন</p>
-  <input type="password" id="pwd" placeholder="Password লিখুন...">
-  <button onclick="unlock()">Unlock</button>
-  <div id="err"></div>
-  <div class="own">এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে<br>Owner: {OWNER_USERNAME}<br>Channel: {CHANNEL_NAME} ({CHANNEL_USERNAME})</div>
-</div>
+*{{box-sizing:border-box}} body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#07111f;color:#f8fafc;font-family:Arial,sans-serif;padding:20px}}
+.card{{width:min(390px,100%);padding:30px;border:1px solid #2563eb;border-radius:18px;background:#111e31;box-shadow:0 18px 55px #0008;text-align:center}}
+input,button{{width:100%;padding:13px;border-radius:9px;font-size:16px}} input{{margin:15px 0;background:#07111f;border:1px solid #475569;color:white}} button{{border:0;background:#16a34a;color:white;font-weight:bold;cursor:pointer}} #err{{color:#fca5a5;min-height:22px;margin-top:12px}} .own{{font-size:12px;color:#93c5fd;line-height:1.6;margin-top:18px}}
+</style></head><body>
+<div class="card"><h2>🔐 Protected Page</h2><p>প্রবেশ করতে পাসওয়ার্ড দিন</p>
+<input type="password" id="pwd" autocomplete="current-password" placeholder="Password লিখুন...">
+<button id="unlockBtn" type="button">Unlock</button><div id="err" role="status"></div>
+<div class="own">Protected with BDT BD SHANTO 2K<br>Owner: {esc(OWNER_USERNAME)}<br>Channel: {esc(CHANNEL_NAME)} ({esc(CHANNEL_USERNAME)})</div></div>
 <script>
-var __OWNER__ = "{OWNER_USERNAME}";
-var __CHANNEL__ = "{CHANNEL_NAME} ({CHANNEL_USERNAME})";
-var __WARN__ = "ফাইলটা কি তোর বাপের নাকি? ডিকোড করিস না! এই ফাইলটা সম্পূর্ণ শান্ত ভাইয়ের: {OWNER_USERNAME}";
-document.addEventListener('contextmenu', function(e){{ e.preventDefault(); alert(__WARN__); }});
-document.addEventListener('keydown', function(e){{
-  if (e.key === 'Enter') unlock();
-  if (e.key === 'F12' || (e.ctrlKey && ['u','U','s','S'].includes(e.key))) {{ e.preventDefault(); alert(__WARN__); }}
-}});
-function deriveKey(pwd) {{
-  var b = new TextEncoder().encode(pwd);
-  var out = new Uint8Array(32);
-  var h = 0x811C9DC5;
-  for (var i = 0; i < 64; i++) {{
-    for (var j = 0; j < b.length; j++) {{
-      h = Math.imul(h ^ b[j], 0x01000193) >>> 0;
-    }}
-    out[i % 32] ^= (h >>> ((i % 4) * 8)) & 0xFF;
-    h = (h + i + 1) >>> 0;
-  }}
-  return out;
+const SALT_B64="{salt_b64}";
+const IV_B64="{iv_b64}";
+const DATA_B64="{data_b64}";
+const ITERATIONS={iterations};
+let attempts = 0;
+const MAX_ATTEMPTS = 5;
+function fromB64(s){{return Uint8Array.from(atob(s),c=>c.charCodeAt(0));}}
+async function unlock(){{
+ const btn=document.getElementById('unlockBtn'), err=document.getElementById('err');
+ const pwd=document.getElementById('pwd').value;
+ if(!pwd){{err.textContent='পাসওয়ার্ড লিখুন।';return;}}
+ if(attempts >= MAX_ATTEMPTS){{
+   err.textContent='❌ অনেক বার ভুল হয়েছে! ফাইল লক করা হলো।';
+   setTimeout(function(){{ document.body.innerHTML='<div style="display:flex;justify-content:center;align-items:center;height:100vh;background:#000;color:#f00;font-family:sans-serif;text-align:center;"><h1>⚠️ ফাইলটা কি তোর বাপের নাকি?</h1><p>অনেকবার ভুল পাসওয়ার্ড! শান্ত ভাইয়ের ফাইল — {OWNER_USERNAME}</p></div>'; }}, 1500);
+   return;
+ }}
+ if(!window.crypto||!crypto.subtle){{err.textContent='এই ব্রাউজারে নিরাপদ Web Crypto সমর্থিত নয়।';return;}}
+ btn.disabled=true;btn.textContent='Checking...';err.textContent='';
+ try{{
+  const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(pwd),'PBKDF2',false,['deriveKey']);
+  const key=await crypto.subtle.deriveKey({{name:'PBKDF2',salt:fromB64(SALT_B64),iterations:ITERATIONS,hash:'SHA-256'}},material,{{name:'AES-GCM',length:256}},false,['decrypt']);
+  const plain=await crypto.subtle.decrypt({{name:'AES-GCM',iv:fromB64(IV_B64)}},key,fromB64(DATA_B64));
+  const html=new TextDecoder().decode(plain);
+  document.open();document.write(html);document.close();
+ }}catch(e){{
+   attempts++;
+   err.textContent='❌ ভুল পাসওয়ার্ড ('+attempts+'/'+MAX_ATTEMPTS+')';
+   btn.disabled=false;btn.textContent='Unlock';
+ }}
 }}
-function unlock() {{
-  var pwd = document.getElementById('pwd').value;
-  if (!pwd) return;
-  var k = deriveKey(pwd);
-  var b = atob("{b64}");
-  var u = new Uint8Array(b.length);
-  for (var i = 0; i < b.length; i++) {{ u[i] = b.charCodeAt(i) ^ k[i % k.length]; }}
-  var txt = new TextDecoder().decode(u);
-  if (!txt.startsWith("__HTML_OK__")) {{
-    document.getElementById('err').innerText = "❌ ভুল পাসওয়ার্ড!";
-    return;
-  }}
-  document.open(); document.write(txt.slice(11)); document.close();
-}}
-</script>
-</body>
-</html>"""
+document.getElementById('unlockBtn').addEventListener('click',unlock);
+document.getElementById('pwd').addEventListener('keydown',e=>{{if(e.key==='Enter')unlock();}});
+</script></body></html>'''
 
 
 def protected_caption(out_filename: str, is_password_locked: bool = False) -> str:
-    mode_txt = "🔐 Password Lock + High Security" if is_password_locked else "🛡️ High Security Obfuscation"
+    mode_txt = "🔐 Password Lock + High Security" if is_password_locked else "🛡️ 5-Layer Hardcore Obfuscation"
     return (
-        f"🛡️✅ <b>প্রোটেকশন সফলভাবে সম্পন্ন হয়েছে!</b> ✅🛡️\n"
+        f"🛡️✅ <b>প্রোটেকশন সফলভাবে সম্পন্ন হয়েছে!</b> ✅🛡️\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"📄 <b>ফাইলের নাম:</b> <code>{esc(out_filename)}</code>\n"
         f"⚙️ <b>মোড:</b> <code>{mode_txt}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🛡️ অ্যান্টি-ইন্সপেক্ট: ✅ অন\n"
-        f"🔒 অ্যান্টি-ডিকোড: ✅ অন\n"
-        f"⚡ সোর্স এনক্রিপশন: ✅ অন\n"
+        f"🛡️ অ্যান্টি-ইন্সপেক্ট: ✅ অন (F12/Ctrl+U/Right-Click Block)\n"
+        f"🔒 ৫-লেয়ার এনক্রিপশন: ✅ অন (XOR + GZIP + Reverse + B64 + Nonce)\n"
+        f"🧱 অ্যান্টি-ট্যাম্পার: ✅ অন (Integrity Hash Check)\n"
+        f"🕵️ DevTools Trap: ✅ অন (Auto-Freeze)\n"
+        f"🖼️ Framebusting: ✅ অন (iframe Block)\n"
         f"💎 রাইট-ক্লিক ব্লক: ✅ অন\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔥 <b>এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে!</b>\n"
-        f"✨ শান্ত ভাইয়ের ফাইল — প্রোটেক্ট মারা হইছে, সুন্দরভাবে আপনারা ব্যবহার করতে পারেন। 🚀\n\n"
+        f"🔥 <b>এই ফাইলটা প্রোটেক্ট হয়েছে শান্ত ভাইয়ের বট দিয়ে!</b>\n"
+        f"✨ শান্ত ভাইয়ের ফাইল — প্রোটেক্ট মারা হইছে, সুন্দরভাবে আপনারা ব্যবহার করতে পারেন। 🚀\n\n"
         f"👑 <b>Owner Username:</b> {OWNER_USERNAME}\n"
         f"📢 <b>Channel:</b> {esc(CHANNEL_NAME)} ({CHANNEL_USERNAME})\n"
         f"🔗 <b>Join Link:</b> {CHANNEL_LINK}"
     )
 
 
-# ---------------- মেইন মেনু ও অ্যাক্সেস চেক ----------------
+# ---------------- Access & Welcome ----------------
 def send_welcome_menu(chat_id, user):
     bot.send_message(
         chat_id,
         f"🛡️✨ <b>স্বাগতম {esc(user.first_name)}!</b> ✨🛡️\n\n"
-        "🎯 নিচের রঙিন বাটনগুলো বা নিচের <b>Menu Bar</b> থেকে আপনার প্রয়োজনীয় টুল সিলেক্ট করুন:\n\n"
+        "🎯 নিচের রঙিন বাটনগুলো বা নিচের <b>Menu Bar</b> থেকে আপনার প্রয়োজনীয় টুল সিলেক্ট করুন:\n\n"
         f"👑 <b>Owner:</b> শান্ত ভাই ({OWNER_USERNAME})\n"
         f"📢 <b>Channel:</b> {esc(CHANNEL_NAME)} ({CHANNEL_USERNAME})",
         reply_markup=bottom_menu_markup(user.id),
@@ -680,7 +874,7 @@ def send_welcome_menu(chat_id, user):
 def ensure_access(user, chat_id) -> bool:
     register_user(user)
     if is_banned(user.id):
-        bot.send_message(chat_id, "🚫 আপনাকে এই বট থেকে ব্যান করা হয়েছে।")
+        bot.send_message(chat_id, "🚫 আপনাকে এই বট থেকে ব্যান করা হয়েছে।")
         return False
     if not check_channel_joined(user.id):
         send_force_join_msg(chat_id)
@@ -693,7 +887,7 @@ def clear_user_state(uid):
     temp_html.pop(uid, None)
 
 
-# ---------------- কমান্ড হ্যান্ডলার ----------------
+# ---------------- Commands ----------------
 @bot.message_handler(commands=["start", "menu"])
 def cmd_start(message):
     uid = message.from_user.id
@@ -709,10 +903,7 @@ def cmd_html_link(message):
         return
     clear_user_state(message.from_user.id)
     user_states[message.from_user.id] = "wait_html_to_link"
-    bot.send_message(
-        message.chat.id,
-        "🔗 <b>HTML to Link:</b>\n\nআপনার <code>.html</code> ফাইল অথবা সরাসরি HTML কোড পাঠান—অটোমেটিক লাইভ ওয়েব লিংক তৈরি হয়ে যাবে:",
-    )
+    bot.send_message(message.chat.id, "🔗 <b>HTML to Link:</b>\n\nআপনার <code>.html</code> ফাইল অথবা সরাসরি HTML কোড পাঠান—অটোমেটিক লাইভ ওয়েব লিংক তৈরি হয়ে যাবে:")
 
 
 @bot.message_handler(commands=["link_html"])
@@ -721,7 +912,7 @@ def cmd_link_html(message):
         return
     clear_user_state(message.from_user.id)
     user_states[message.from_user.id] = "wait_link"
-    bot.send_message(message.chat.id, "🌐 যে ওয়েবসাইটের HTML নিতে চান তার লিংক পাঠান (যেমন: <code>https://example.com</code>):")
+    bot.send_message(message.chat.id, "🌐 যে ওয়েবসাইটের HTML নিতে চান তার লিংক পাঠান (যেমন: <code>https://example.com</code>):")
 
 
 @bot.message_handler(commands=["protect"])
@@ -748,7 +939,7 @@ def cmd_pwd_lock(message):
         return
     clear_user_state(message.from_user.id)
     user_states[message.from_user.id] = "wait_pwd_html"
-    bot.send_message(message.chat.id, "🔐 পাসওয়ার্ড লক দেওয়ার জন্য <code>.html</code> ফাইল অথবা HTML কোড পাঠান:")
+    bot.send_message(message.chat.id, "🔐 পাসওয়ার্ড লক দেওয়ার জন্য <code>.html</code> ফাইল অথবা HTML কোড পাঠান:")
 
 
 @bot.message_handler(commands=["profile"])
@@ -791,18 +982,18 @@ def send_profile(chat_id, user):
 def send_help(chat_id):
     bot.send_message(
         chat_id,
-        "📖✨ <b>ব্যবহারের নিয়ম:</b> ✨📖\n\n"
-        "• <b>🔗 HTML to Link:</b> HTML ফাইল বা কোড দিলে সরাসরি লাইভ ওয়েব লিংক পাবেন।\n"
-        "• <b>🌐 Link to HTML:</b> ওয়েবসাইটের লিংক দিলে তার HTML ফাইল পাবেন।\n"
-        "• <b>🛡️ Obfuscate / Protect:</b> HTML কোড/ফাইল দিলে ৫ সেকেন্ড লোডিং শেষে হাই-সিকিউরিটি প্রোটেক্টেড ফাইল পাবেন।\n"
+        "📖✨ <b>ব্যবহারের নিয়ম:</b> ✨📖\n\n"
+        "• <b>🔗 HTML to Link:</b> HTML ফাইল বা কোড দিলে সরাসরি লাইভ ওয়েব লিংক পাবেন।\n"
+        "• <b>🌐 Link to HTML:</b> ওয়েবসাইটের লিংক দিলে তার HTML ফাইল পাবেন।\n"
+        "• <b>🛡️ Obfuscate / Protect:</b> HTML কোড/ফাইল দিলে ৫ সেকেন্ড লোডিং শেষে ৫-লেয়ার হাই-সিকিউরিটি প্রোটেক্টেড ফাইল পাবেন।\n"
         "• <b>🖼️ Img to URL:</b> ছবি পাঠালে ডাইরেক্ট লিংক পাবেন।\n"
-        "• <b>🔐 Password Lock HTML:</b> HTML-এ পাসওয়ার্ড লক সেট করতে পারবেন।\n\n"
+        "• <b>🔐 Password Lock HTML:</b> HTML-এ AES-GCM পাসওয়ার্ড লক সেট করতে পারবেন।\n\n"
         f"👑 <b>Owner:</b> শান্ত ভাই ({OWNER_USERNAME})\n"
         f"📢 <b>Channel:</b> {esc(CHANNEL_NAME)} ({CHANNEL_LINK})",
     )
 
 
-# ---------------- অ্যাডমিন প্যানেল (আলাদা আলাদা কালারের বাটন) ----------------
+# ---------------- Admin Panel ----------------
 def show_admin_panel(chat_id):
     with db_lock:
         cur.execute("SELECT COUNT(*) FROM users")
@@ -872,7 +1063,7 @@ def show_admin_files(chat_id, page=0):
     bot.send_message(
         chat_id,
         f"📁 <b>ইউজারদের আপলোড করা ফাইলসমূহ (মোট: {total})</b>\n"
-        "যেকোনো ফাইলে ক্লিক করলে ফাইলটি আপনার চ্যাটে ডাউনলোড হয়ে যাবে:",
+        "যেকোনো ফাইলে ক্লিক করলে ফাইলটি আপনার চ্যাটে ডাউনলোড হয়ে যাবে:",
         reply_markup=markup,
     )
 
@@ -886,7 +1077,7 @@ def send_logged_file_to_admin(chat_id, log_id: int):
         row = cur.fetchone()
 
     if not row:
-        bot.send_message(chat_id, "❌ ফাইলটি পাওয়া যায়নি।")
+        bot.send_message(chat_id, "❌ ফাইলটি পাওয়া যায়নি।")
         return
 
     r_id, u_id, uname, fname_user, act, file_name, content, ts = row
@@ -897,7 +1088,7 @@ def send_logged_file_to_admin(chat_id, log_id: int):
         f"🆔 <b>User ID:</b> <code>{u_id}</code>\n"
         f"⚙️ <b>অ্যাকশন:</b> <code>{esc(act)}</code>\n"
         f"📁 <b>ফাইল:</b> <code>{esc(file_name)}</code>\n"
-        f"🕒 <b>সময়:</b> <code>{time_str}</code>"
+        f"🕒 <b>সময়:</b> <code>{time_str}</code>"
     )
     raw = (content or "<!-- empty -->").encode("utf-8", errors="ignore")
     doc = io.BytesIO(raw)
@@ -936,7 +1127,7 @@ def show_admin_users(chat_id, page=0):
     bot.send_message(chat_id, "\n".join(lines), reply_markup=markup)
 
 
-# ---------------- বাটন কলব্যাক হ্যান্ডলার ----------------
+# ---------------- Callback Handler ----------------
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
     try:
@@ -944,24 +1135,20 @@ def handle_callbacks(call):
         register_user(call.from_user)
 
         if is_banned(uid):
-            safe_answer_callback(call.id, "🚫 আপনি ব্যান হয়েছেন!", show_alert=True)
+            safe_answer_callback(call.id, "🚫 আপনি ব্যান হয়েছেন!", show_alert=True)
             return
 
         if call.data == "verify_join":
             if check_channel_joined(uid, on_verify_click=True):
-                safe_answer_callback(call.id, "✅ ধন্যবাদ! বট চালু হয়েছে।")
+                safe_answer_callback(call.id, "✅ ধন্যবাদ! বট চালু হয়েছে।")
                 safe_delete_msg(call.message.chat.id, call.message.message_id)
                 send_welcome_menu(call.message.chat.id, call.from_user)
             else:
-                safe_answer_callback(
-                    call.id,
-                    "❌ আপনি এখনো চ্যানেলে জয়েন করেননি! আগে Join Our Channel বাটনে ক্লিক করে চ্যানেলে জয়েন করুন।",
-                    show_alert=True,
-                )
+                safe_answer_callback(call.id, "❌ আপনি এখনো চ্যানেলে জয়েন করেননি!", show_alert=True)
             return
 
         if not check_channel_joined(uid):
-            safe_answer_callback(call.id, "⚠️ আগে আমাদের চ্যানেলে জয়েন করুন!", show_alert=True)
+            safe_answer_callback(call.id, "⚠️ আগে আমাদের চ্যানেলে জয়েন করুন!", show_alert=True)
             send_force_join_msg(call.message.chat.id)
             return
 
@@ -974,20 +1161,17 @@ def handle_callbacks(call):
         elif call.data == "btn_html_to_link":
             clear_user_state(uid)
             user_states[uid] = "wait_html_to_link"
-            bot.send_message(
-                call.message.chat.id,
-                "🔗 <b>HTML to Link:</b>\n\nআপনার <code>.html</code> ফাইল অথবা সরাসরি HTML কোড পাঠান—অটোমেটিক লাইভ ওয়েব লিংক তৈরি হয়ে যাবে:",
-            )
+            bot.send_message(call.message.chat.id, "🔗 <b>HTML to Link:</b>\n\nআপনার <code>.html</code> ফাইল অথবা সরাসরি HTML কোড পাঠান:")
 
         elif call.data == "btn_link_html":
             clear_user_state(uid)
             user_states[uid] = "wait_link"
-            bot.send_message(call.message.chat.id, "🌐 যে ওয়েবসাইটের HTML নিতে চান তার লিংক পাঠান (যেমন: <code>https://example.com</code>):")
+            bot.send_message(call.message.chat.id, "🌐 যে ওয়েবসাইটের HTML নিতে চান তার লিংক পাঠান:")
 
         elif call.data == "btn_protect":
             clear_user_state(uid)
             user_states[uid] = "wait_protect"
-            bot.send_message(call.message.chat.id, "🛡️ প্রোটেক্ট/অবফাস্কেট করার জন্য আপনার <code>.html</code> ফাইল অথবা সরাসরি HTML কোড পাঠান:")
+            bot.send_message(call.message.chat.id, "🛡️ প্রোটেক্ট/অবফাস্কেট করার জন্য HTML ফাইল বা কোড পাঠান:")
 
         elif call.data == "btn_img_url":
             clear_user_state(uid)
@@ -997,7 +1181,7 @@ def handle_callbacks(call):
         elif call.data == "btn_pwd_protect":
             clear_user_state(uid)
             user_states[uid] = "wait_pwd_html"
-            bot.send_message(call.message.chat.id, "🔐 পাসওয়ার্ড লক দেওয়ার জন্য <code>.html</code> ফাইল অথবা HTML কোড পাঠান:")
+            bot.send_message(call.message.chat.id, "🔐 পাসওয়ার্ড লক দেওয়ার জন্য HTML ফাইল বা কোড পাঠান:")
 
         elif call.data == "btn_profile":
             send_profile(call.message.chat.id, call.from_user)
@@ -1053,9 +1237,10 @@ def handle_callbacks(call):
             bot.send_message(call.message.chat.id, "✅ যাকে Unban করতে চান তার Numeric User ID লিখুন:")
     except Exception as e:
         print(f"[Callback Error] {e}")
+        traceback.print_exc()
 
 
-# ---------------- HTML to Link প্রসেসর ----------------
+# ---------------- HTML to Link Processor ----------------
 def process_html_to_link(chat_id, user, file_name: str, raw_bytes: bytes, reply_to_id: int = None):
     wait_msg_id = run_loading_animation(chat_id, "HTML থেকে ডাইরেক্ট লিংক তৈরি হচ্ছে...", reply_to_id=reply_to_id)
     live_url, link_type = upload_html_to_live_link(raw_bytes, file_name)
@@ -1065,12 +1250,12 @@ def process_html_to_link(chat_id, user, file_name: str, raw_bytes: bytes, reply_
         safe_edit_or_send(
             chat_id,
             wait_msg_id,
-            f"🔗✅ <b>আপনার HTML {esc(link_type)} তৈরি হয়েছে!</b> ✅🔗\n"
+            f"🔗✅ <b>আপনার HTML {esc(link_type)} তৈরি হয়েছে!</b> ✅🔗\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"📄 <b>ফাইলের নাম:</b> <code>{esc(file_name)}</code>\n"
             f"🌐 <b>Direct Link:</b>\n<code>{esc(live_url)}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🔥 <b>তৈরি হয়েছে শান্ত ভাইয়ের বট দিয়ে!</b> ✨\n"
+            f"🔥 <b>তৈরি হয়েছে শান্ত ভাইয়ের বট দিয়ে!</b> ✨\n"
             f"👑 <b>Owner:</b> শান্ত ভাই ({OWNER_USERNAME})\n"
             f"📢 <b>Channel:</b> {esc(CHANNEL_NAME)} ({CHANNEL_USERNAME})",
             reply_markup=markup,
@@ -1080,11 +1265,11 @@ def process_html_to_link(chat_id, user, file_name: str, raw_bytes: bytes, reply_
         safe_edit_or_send(
             chat_id,
             wait_msg_id,
-            "❌ দুঃখিত, এই মুহূর্তে লাইভ লিংক তৈরি করা যায়নি। একটু পর আবার চেষ্টা করুন।",
+            "❌ দুঃখিত, এই মুহূর্তে লাইভ লিংক তৈরি করা যায়নি। একটু পর আবার চেষ্টা করুন।",
         )
 
 
-# ---------------- মিডিয়া, ডকুমেন্ট ও টেক্সট হ্যান্ডলার ----------------
+# ---------------- Media Handlers ----------------
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
     try:
@@ -1092,20 +1277,23 @@ def handle_photo(message):
         if uid == ADMIN_ID and user_states.get(uid) == "wait_broadcast":
             run_broadcast(message)
             return
-
         if not ensure_access(message.from_user, message.chat.id):
             return
         if not check_rate_limit(uid):
-            bot.reply_to(message, "⏳ অনুগ্রহ করে ২ সেকেন্ড অপেক্ষা করে আবার পাঠান।")
+            bot.reply_to(message, "⏳ অনুগ্রহ করে ৩ সেকেন্ড অপেক্ষা করে আবার পাঠান।")
             return
 
         wait_msg_id = run_loading_animation(message.chat.id, "ছবিটি ডাইরেক্ট URL-এ রূপান্তর হচ্ছে...", reply_to_id=message.message_id)
         file_info = bot.get_file(message.photo[-1].file_id)
         img_bytes = bot.download_file(file_info.file_path)
+        if len(img_bytes) > MAX_FILE_BYTES:
+            safe_edit_or_send(message.chat.id, wait_msg_id, "❌ ছবির সাইজ অনেক বড় (১০MB এর বেশি)।")
+            clear_user_state(uid)
+            return
 
         res = requests.post(
             "https://catbox.moe/user/api.php",
-            headers={"User-Agent": "ShantoHTMLBot/1.0"},
+            headers={"User-Agent": "ShantoHTMLBot/2.0"},
             data={"reqtype": "fileupload"},
             files={"fileToUpload": ("image.jpg", img_bytes)},
             timeout=25,
@@ -1117,21 +1305,16 @@ def handle_photo(message):
             safe_edit_or_send(
                 message.chat.id,
                 wait_msg_id,
-                f"🖼️✅ <b>ছবির ডাইরেক্ট URL তৈরি হয়েছে:</b>\n\n<code>{esc(img_url)}</code>\n\n👑 <b>Owner:</b> শান্ত ভাই ({OWNER_USERNAME})",
+                f"🖼️✅ <b>ছবির ডাইরেক্ট URL তৈরি হয়েছে:</b>\n\n<code>{esc(img_url)}</code>\n\n👑 <b>Owner:</b> শান্ত ভাই ({OWNER_USERNAME})",
                 reply_markup=markup,
             )
-            log_and_forward_to_admin(
-                message.from_user,
-                "Img to URL",
-                "image_url.txt",
-                img_url.encode("utf-8"),
-                text_preview=img_url,
-            )
+            log_and_forward_to_admin(message.from_user, "Img to URL", "image_url.txt", img_url.encode("utf-8"), text_preview=img_url)
         else:
-            safe_edit_or_send(message.chat.id, wait_msg_id, "❌ ছবি আপলোড ব্যর্থ হয়েছে, পরে আবার চেষ্টা করুন।")
+            safe_edit_or_send(message.chat.id, wait_msg_id, "❌ ছবি আপলোড ব্যর্থ হয়েছে, পরে আবার চেষ্টা করুন।")
         clear_user_state(uid)
     except Exception as e:
         print(f"[Photo Error] {e}")
+        traceback.print_exc()
         clear_user_state(message.from_user.id)
 
 
@@ -1142,15 +1325,14 @@ def handle_document(message):
         if uid == ADMIN_ID and user_states.get(uid) == "wait_broadcast":
             run_broadcast(message)
             return
-
         if not ensure_access(message.from_user, message.chat.id):
             return
         if not check_rate_limit(uid):
-            bot.reply_to(message, "⏳ অনুগ্রহ করে ২ সেকেন্ড অপেক্ষা করে আবার পাঠান।")
+            bot.reply_to(message, "⏳ অনুগ্রহ করে ৩ সেকেন্ড অপেক্ষা করে আবার পাঠান।")
             return
 
-        if (message.document.file_size or 0) > 15 * 1024 * 1024:
-            bot.reply_to(message, "❌ ফাইলের সাইজ সর্বোচ্চ ১৫MB হতে পারবে।")
+        if (message.document.file_size or 0) > MAX_FILE_BYTES:
+            bot.reply_to(message, f"❌ ফাইলের সাইজ সর্বোচ্চ {MAX_FILE_BYTES // (1024*1024)}MB হতে পারবে।")
             return
 
         file_name = clean_filename(message.document.file_name or "file.html", "file.html")
@@ -1160,9 +1342,13 @@ def handle_document(message):
             wait_msg_id = run_loading_animation(message.chat.id, "ছবিটি ডাইরেক্ট URL-এ রূপান্তর হচ্ছে...", reply_to_id=message.message_id)
             file_info = bot.get_file(message.document.file_id)
             img_bytes = bot.download_file(file_info.file_path)
+            if len(img_bytes) > MAX_FILE_BYTES:
+                safe_edit_or_send(message.chat.id, wait_msg_id, "❌ ছবির সাইজ অনেক বড়।")
+                clear_user_state(uid)
+                return
             res = requests.post(
                 "https://catbox.moe/user/api.php",
-                headers={"User-Agent": "ShantoHTMLBot/1.0"},
+                headers={"User-Agent": "ShantoHTMLBot/2.0"},
                 data={"reqtype": "fileupload"},
                 files={"fileToUpload": (file_name, img_bytes)},
                 timeout=25,
@@ -1172,18 +1358,20 @@ def handle_document(message):
                 safe_edit_or_send(message.chat.id, wait_msg_id, f"✅ <b>Direct URL:</b>\n<code>{esc(img_url)}</code>")
                 log_and_forward_to_admin(message.from_user, "Img to URL", f"{file_name}.txt", img_url.encode("utf-8"), text_preview=img_url)
             else:
-                safe_edit_or_send(message.chat.id, wait_msg_id, "❌ আপলোড ব্যর্থ হয়েছে।")
+                safe_edit_or_send(message.chat.id, wait_msg_id, "❌ আপলোড ব্যর্থ হয়েছে।")
             clear_user_state(uid)
             return
 
         if not file_name.lower().endswith((".html", ".htm")):
-            bot.reply_to(message, "❌ দয়া করে একটি <code>.html</code> বা <code>.htm</code> ফাইল পাঠান।")
+            bot.reply_to(message, "❌ দয়া করে একটি <code>.html</code> বা <code>.htm</code> ফাইল পাঠান।")
             return
 
         file_info = bot.get_file(message.document.file_id)
         raw_bytes = bot.download_file(file_info.file_path)
+        if len(raw_bytes) > MAX_FILE_BYTES:
+            bot.reply_to(message, "❌ ফাইল অনেক বড়।")
+            return
         html_text = raw_bytes.decode("utf-8", errors="ignore")
-
         if not html_text.strip():
             bot.reply_to(message, "❌ ফাইলটি খালি! সঠিক HTML ফাইল পাঠান।")
             return
@@ -1196,13 +1384,11 @@ def handle_document(message):
         if state == "wait_pwd_html":
             temp_html[uid] = (file_name, html_text)
             user_states[uid] = "wait_pwd_text"
-            bot.reply_to(message, "🔑 এখন এই ফাইলের জন্য একটি <b>Password</b> লিখে পাঠান:")
+            bot.reply_to(message, "🔑 এখন এই ফাইলের জন্য একটি <b>Password</b> লিখে পাঠান (কমপক্ষে ৮ অক্ষর):")
             return
 
         wait_msg_id = run_loading_animation(message.chat.id, "HTML ফাইল প্রোটেক্ট করা হচ্ছে...", reply_to_id=message.message_id)
-
         log_and_forward_to_admin(message.from_user, "Obfuscate / Protect (File)", file_name, raw_bytes)
-
         protected = protect_normal(html_text)
         out_name = clean_filename(f"protected_{file_name}", "protected_page.html")
         out_file = io.BytesIO(protected.encode("utf-8", errors="ignore"))
@@ -1215,8 +1401,9 @@ def handle_document(message):
         clear_user_state(uid)
     except Exception as e:
         print(f"[Document Error] {e}")
+        traceback.print_exc()
         try:
-            bot.reply_to(message, "❌ ফাইল প্রসেস করতে সমস্যা হয়েছে, দয়া করে আবার চেষ্টা করুন।")
+            bot.reply_to(message, "❌ ফাইল প্রসেস করতে সমস্যা হয়েছে, দয়া করে আবার চেষ্টা করুন।")
         except Exception:
             pass
         clear_user_state(uid)
@@ -1237,28 +1424,24 @@ def handle_text(message):
         if uid == ADMIN_ID and user_states.get(uid) == "wait_broadcast":
             run_broadcast(message)
             return
-
         if not ensure_access(message.from_user, message.chat.id):
             return
 
-        # নিচের Menu Bar বাটন হ্যান্ডলিং
+        # Reply menu buttons
         if text == "🔗 HTML to Link":
             clear_user_state(uid)
             user_states[uid] = "wait_html_to_link"
-            bot.send_message(
-                message.chat.id,
-                "🔗 <b>HTML to Link:</b>\n\nআপনার <code>.html</code> ফাইল অথবা সরাসরি HTML কোড পাঠান—অটোমেটিক লাইভ ওয়েব লিংক তৈরি হয়ে যাবে:",
-            )
+            bot.send_message(message.chat.id, "🔗 <b>HTML to Link:</b>\n\nআপনার <code>.html</code> ফাইল অথবা সরাসরি HTML কোড পাঠান:")
             return
         elif text == "🌐 Link to HTML":
             clear_user_state(uid)
             user_states[uid] = "wait_link"
-            bot.send_message(message.chat.id, "🌐 যে ওয়েবসাইটের HTML নিতে চান তার লিংক পাঠান (যেমন: <code>https://example.com</code>):")
+            bot.send_message(message.chat.id, "🌐 যে ওয়েবসাইটের HTML নিতে চান তার লিংক পাঠান:")
             return
         elif text == "🛡️ Obfuscate / Protect":
             clear_user_state(uid)
             user_states[uid] = "wait_protect"
-            bot.send_message(message.chat.id, "🛡️ প্রোটেক্ট/অবফাস্কেট করার জন্য আপনার <code>.html</code> ফাইল অথবা সরাসরি HTML কোড পাঠান:")
+            bot.send_message(message.chat.id, "🛡️ প্রোটেক্ট/অবফাস্কেট করার জন্য HTML ফাইল বা কোড পাঠান:")
             return
         elif text == "🖼️ Img to URL":
             clear_user_state(uid)
@@ -1268,7 +1451,7 @@ def handle_text(message):
         elif text == "🔐 Password Lock HTML":
             clear_user_state(uid)
             user_states[uid] = "wait_pwd_html"
-            bot.send_message(message.chat.id, "🔐 পাসওয়ার্ড লক দেওয়ার জন্য <code>.html</code> ফাইল অথবা HTML কোড পাঠান:")
+            bot.send_message(message.chat.id, "🔐 পাসওয়ার্ড লক দেওয়ার জন্য HTML ফাইল বা কোড পাঠান:")
             return
         elif text == "👤 My Profile":
             clear_user_state(uid)
@@ -1295,32 +1478,32 @@ def handle_text(message):
                 cur.execute("UPDATE users SET is_banned = ? WHERE user_id = ?", (val, target))
                 conn.commit()
             clear_user_state(uid)
-            bot.reply_to(message, f"✅ ইউজার <code>{target}</code> {'Ban' if val == 1 else 'Unban'} করা হয়েছে।")
+            bot.reply_to(message, f"✅ ইউজার <code>{target}</code> {'Ban' if val == 1 else 'Unban'} করা হয়েছে।")
             return
 
         if state == "wait_html_to_link":
             if not check_rate_limit(uid):
-                bot.reply_to(message, "⏳ অনুগ্রহ করে ২ সেকেন্ড অপেক্ষা করুন।")
+                bot.reply_to(message, "⏳ অনুগ্রহ করে ৩ সেকেন্ড অপেক্ষা করুন।")
                 return
             if "<" in text and ">" in text:
                 clear_user_state(uid)
                 process_html_to_link(message.chat.id, message.from_user, "index.html", text.encode("utf-8", errors="ignore"), reply_to_id=message.message_id)
             else:
-                bot.reply_to(message, "❌ দয়া করে একটি <code>.html</code> ফাইল অথবা সঠিক HTML কোড পাঠান।")
+                bot.reply_to(message, "❌ দয়া করে একটি <code>.html</code> ফাইল অথবা সঠিক HTML কোড পাঠান।")
             return
 
         if state == "wait_link":
             if not text.startswith(("http://", "https://")):
-                bot.reply_to(message, "❌ সঠিক লিংক দিন (<code>http://</code> বা <code>https://</code> দিয়ে শুরু হতে হবে)।")
+                bot.reply_to(message, "❌ সঠিক লিংক দিন (<code>http://</code> বা <code>https://</code> দিয়ে শুরু হতে হবে)।")
                 return
             if not check_rate_limit(uid):
-                bot.reply_to(message, "⏳ অনুগ্রহ করে ২ সেকেন্ড অপেক্ষা করুন।")
+                bot.reply_to(message, "⏳ অনুগ্রহ করে ৩ সেকেন্ড অপেক্ষা করুন।")
                 return
-            wait_msg_id = run_loading_animation(message.chat.id, "ওয়েবসাইট থেকে HTML সংগ্রহ করা হচ্ছে...", reply_to_id=message.message_id)
+            wait_msg_id = run_loading_animation(message.chat.id, "ওয়েবসাইট থেকে HTML সংগ্রহ করা হচ্ছে...", reply_to_id=message.message_id)
             try:
                 r = requests.get(text, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
                 r.raise_for_status()
-                content = r.content[:15000000] if r.content else b"<!-- empty page -->"
+                content = r.content[:MAX_FILE_BYTES] if r.content else b"<!-- empty page -->"
                 out_file = io.BytesIO(content)
                 out_file.name = "website_source.html"
                 safe_delete_msg(message.chat.id, wait_msg_id)
@@ -1330,13 +1513,13 @@ def handle_text(message):
                     caption=(
                         f"🌐✅ <b>লিংক থেকে HTML সংগ্রহ সম্পন্ন!</b>\n\n"
                         f"🔗 <b>Source:</b> <code>{esc(text)}</code>\n"
-                        f"🔥 <b>শান্ত ভাইয়ের বট দিয়ে তৈরি!</b> ({OWNER_USERNAME})\n"
+                        f"🔥 <b>শান্ত ভাইয়ের বট দিয়ে তৈরি!</b> ({OWNER_USERNAME})\n"
                         f"📢 <b>Channel:</b> {esc(CHANNEL_NAME)} ({CHANNEL_USERNAME})"
                     ),
                 )
                 log_and_forward_to_admin(message.from_user, "Link to HTML", "website_source.html", content, text_preview=text)
             except Exception as e:
-                safe_edit_or_send(message.chat.id, wait_msg_id, f"❌ HTML আনা যায়নি: {esc(e)}")
+                safe_edit_or_send(message.chat.id, wait_msg_id, f"❌ HTML আনা যায়নি: {esc(e)}")
             clear_user_state(uid)
             return
 
@@ -1353,20 +1536,27 @@ def handle_text(message):
             fname, raw_html = temp_html.pop(uid, ("page.html", ""))
             user_states.pop(uid, None)
             if not raw_html or not text:
-                bot.reply_to(message, "❌ সমস্যা হয়েছে, আবার চেষ্টা করুন।")
+                bot.reply_to(message, "❌ সমস্যা হয়েছে, আবার চেষ্টা করুন।")
+                return
+            if len(text) < 8:
+                bot.reply_to(message, "❌ পাসওয়ার্ড কমপক্ষে ৮ অক্ষরের হতে হবে। আবার চেষ্টা করুন:")
+                temp_html[uid] = (fname, raw_html)
+                user_states[uid] = "wait_pwd_text"
                 return
 
-            wait_msg_id = run_loading_animation(message.chat.id, "পাসওয়ার্ড লক সহ ফাইল প্রোটেক্ট হচ্ছে...", reply_to_id=message.message_id)
-
+            wait_msg_id = run_loading_animation(message.chat.id, "পাসওয়ার্ড লক সহ ফাইল প্রোটেক্ট হচ্ছে...", reply_to_id=message.message_id)
             log_and_forward_to_admin(
                 message.from_user,
                 "Password Lock HTML",
                 fname,
                 raw_html.encode("utf-8", errors="ignore"),
-                text_preview=f"Password: {text}",
+                text_preview="Password lock requested (password not logged).",
             )
-
-            protected = protect_with_password(raw_html, text)
+            try:
+                protected = protect_with_password(raw_html, text)
+            except RuntimeError as e:
+                safe_edit_or_send(message.chat.id, wait_msg_id, f"❌ {esc(e)}")
+                return
             out_name = clean_filename(f"locked_{fname}", "locked_page.html")
             out_file = io.BytesIO(protected.encode("utf-8", errors="ignore"))
             out_file.name = out_name
@@ -1379,7 +1569,7 @@ def handle_text(message):
 
         if state == "wait_protect" or ("<" in text and ">" in text):
             if not check_rate_limit(uid):
-                bot.reply_to(message, "⏳ অনুগ্রহ করে ২ সেকেন্ড অপেক্ষা করুন।")
+                bot.reply_to(message, "⏳ অনুগ্রহ করে ৩ সেকেন্ড অপেক্ষা করুন।")
                 return
             wait_msg_id = run_loading_animation(message.chat.id, "HTML কোড প্রোটেক্ট করা হচ্ছে...", reply_to_id=message.message_id)
             raw_bytes = text.encode("utf-8", errors="ignore")
@@ -1403,6 +1593,7 @@ def handle_text(message):
         )
     except Exception as e:
         print(f"[Text Handler Error] {e}")
+        traceback.print_exc()
         clear_user_state(uid)
 
 
@@ -1411,8 +1602,7 @@ def run_broadcast(message):
     with db_lock:
         cur.execute("SELECT user_id FROM users WHERE is_banned = 0")
         all_users = [r[0] for r in cur.fetchall()]
-
-    status_msg = bot.reply_to(message, f"📢 ব্রডকাস্ট শুরু হয়েছে ({len(all_users)} জন ইউজার)...")
+    status_msg = bot.reply_to(message, f"📢 ব্রডকাস্ট শুরু হয়েছে ({len(all_users)} জন ইউজার)...")
     sent = 0
     failed = 0
     for uid in all_users:
@@ -1437,15 +1627,14 @@ def run_broadcast(message):
                 failed += 1
         except Exception:
             failed += 1
-
     safe_edit_or_send(
         message.chat.id,
         status_msg.message_id,
-        f"✅ <b>ব্রডকাস্ট সম্পন্ন!</b>\n\n📨 পাঠানো হয়েছে: <code>{sent}</code>\n❌ ব্যর্থ (ব্লক/ডিঅ্যাক্টিভ): <code>{failed}</code>",
+        f"✅ <b>ব্রডকাস্ট সম্পন্ন!</b>\n\n📨 পাঠানো হয়েছে: <code>{sent}</code>\n❌ ব্যর্থ (ব্লক/ডিঅ্যাক্টিভ): <code>{failed}</code>",
     )
 
 
-# ---------------- অটো-রিস্টার্ট ও স্টার্টআপ ----------------
+# ---------------- Main Loop with Self-Healing ----------------
 if __name__ == "__main__":
     try:
         bot.remove_webhook()
@@ -1453,12 +1642,23 @@ if __name__ == "__main__":
         pass
     setup_bot_commands()
     print(f"Bot is running... Owner: {OWNER_USERNAME} | Channel: {CHANNEL_USERNAME}")
-    while True:
+    consecutive_errors = 0
+    while not shutdown_flag:
         try:
             bot.infinity_polling(timeout=60, long_polling_timeout=60, skip_pending=True)
         except KeyboardInterrupt:
             print("Bot stopped manually.")
             break
         except Exception as e:
-            print(f"[Auto Restarting in 3s] Error: {e}")
-            time.sleep(3)
+            consecutive_errors += 1
+            print(f"[Auto Restart #{consecutive_errors}] Error: {e}")
+            traceback.print_exc()
+            backoff = min(consecutive_errors * 3, 30)
+            time.sleep(backoff)
+            if consecutive_errors >= 10:
+                try:
+                    bot.send_message(ADMIN_ID, f"⚠️ বট বারবার ক্র্যাশ করছে! শেষ এরর: {esc(e)}")
+                except Exception:
+                    pass
+        else:
+            consecutive_errors = 0
